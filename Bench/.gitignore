@@ -1,0 +1,11 @@
+# 빌드 산출물
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.dll
+*_gcc
+
+# 덩치가 커서 저장소에 넣지 않는 의존물 (VENDOR.md 의 재현 절차로 대신한다)
+third_party/boost/
+third_party/oneTBB/

@@ -1,0 +1,5 @@
+# core.autocrlf=true 환경이라 체크아웃 때 줄바꿈이 바뀐다. 그러면 곤란한 파일만 못박는다.
+#   .sh  : CRLF 로 받으면 WSL 이 "\r" 을 명령 이름의 일부로 읽어 실행이 깨진다.
+#   .bat : LF 로 받으면 cmd 가 rem 줄을 제대로 끊지 못한다(실제로 밟았다).
+*.sh  text eol=lf
+*.bat text eol=crlf
