@@ -1,154 +1,90 @@
-﻿// 벤치 후보 큐들이 한 번역 단위에서 함께 컴파일되고, 최소 동작(넣고 빼기)을 하는지 본다.
-// 성능은 재지 않는다 — 환경이 갖춰졌는지만 확인하는 파일이다.
+﻿// 후보 큐들이 어댑터를 거쳐 같은 코드 한 벌로 돌아가는지 확인한다.
+// 성능은 재지 않는다 — 환경이 갖춰졌는지와 어댑터가 제대로 감쌌는지만 본다.
 //
-// [포함 순서 주의] 외부 라이브러리를 먼저 들이고 우리 큐를 나중에 넣는다.
-//   우리 큐는 LockFreeCompat.h 를 거쳐 windows.h 를 끌어오는데, 그게 먼저 들어가면
-//   min/max 매크로가 외부 라이브러리의 std::min/max 호출을 깨뜨린다. (NOMINMAX 도 함께 준다)
+// 여기서 8종이 같은 함수를 통과한다는 것 자체가 검증이다. 큐마다 다른 코드를 쓰고 있으면
+// 측정 단계에서 "큐 성능"이 아니라 "그 큐용으로 짠 루프의 성능"을 재게 된다.
+
+#include "QueueAdapters.h"
 
 #include <cstdio>
-#include <cstring>
-#include <mutex>
-#include <queue>
-
-// ── 외부 후보 ──
-#include "concurrentqueue.h"           // moodycamel : MPMC, unbounded, 근사 FIFO
-#include "rigtorp/MPMCQueue.h"         // rigtorp    : MPMC, bounded
-#include "atomic_queue/atomic_queue.h" // atomic_queue : MPMC, bounded
-#include "vyukov/VyukovMPMCQueue.h"    // Vyukov     : MPMC, bounded (직접 작성)
-#include <boost/lockfree/queue.hpp>    // boost      : 태그드 포인터, 우리 큐와 직계 비교
-
-#ifdef QBENCH_WITH_TBB
-#include <tbb/concurrent_queue.h> // TBB : 마이크로 락, "잘 만든 락" 기준선
-#endif
-
-// ── 우리 큐 (반드시 마지막) ──
-#include "LockFree/LockFreeQueue.h"
+#include <cstdint>
 
 namespace {
 
+using qbench::Value;
+
 int g_fail = 0;
 
-void Check(const char* name, bool ok)
-{
-    std::printf("  %-16s %s\n", name, ok ? "OK" : "FAIL");
-    if (!ok)
-        ++g_fail;
-}
+inline Value    ToValue(intptr_t i) { return reinterpret_cast<Value>(i); }
+inline intptr_t FromValue(Value v) { return reinterpret_cast<intptr_t>(v); }
 
-constexpr int kSmoke = 8; // 넣고 빼는 횟수
-constexpr int kCap   = 1024;
+constexpr int    kSmoke = 8;    // 넣고 빼는 횟수
+constexpr size_t kCap   = 1024; // 고정 크기 큐의 깊이 (2의 거듭제곱 — Vyukov 요구)
+
+// 어댑터 하나를 검사한다. 실패 지점을 알 수 있게 단계마다 다른 메시지를 준다.
+template <typename Q>
+void Check()
+{
+    Q     q(kCap);
+    Value out  = nullptr;
+    const char* why = nullptr;
+
+    do {
+        // 1. 빈 큐에서 빼기는 실패해야 한다
+        if (q.TryPop(out)) { why = "빈 큐에서 빼기가 성공함"; break; }
+
+        // 2. 넣기 — 값은 1부터 시작한다(0은 널 포인터라 큐에 따라 취급이 다를 수 있다)
+        for (intptr_t i = 1; i <= kSmoke; ++i)
+            if (!q.TryPush(ToValue(i))) { why = "넣기 실패"; break; }
+        if (why) break;
+
+        // 3. 빼기 — 개수와 합이 맞아야 한다(순서는 큐마다 보장이 달라 합으로 본다)
+        intptr_t sum = 0;
+        for (int i = 0; i < kSmoke; ++i) {
+            if (!q.TryPop(out)) { why = "넣은 만큼 빼지 못함"; break; }
+            sum += FromValue(out);
+        }
+        if (why) break;
+
+        constexpr intptr_t kExpect = kSmoke * (kSmoke + 1) / 2;
+        if (sum != kExpect) { why = "빼낸 값의 합이 다름"; break; }
+
+        // 4. 다 뺐으면 다시 비어 있어야 한다
+        if (q.TryPop(out)) { why = "다 뺐는데 더 나옴"; break; }
+    } while (false);
+
+    if (why) {
+        std::printf("  %-14s FAIL  (%s)\n", Q::Name(), why);
+        ++g_fail;
+    } else {
+        std::printf("  %-14s OK\n", Q::Name());
+    }
+}
 
 } // namespace
 
 int main()
 {
-    std::printf("[compile_check] 후보 큐 스모크\n");
+    std::printf("[compile_check] 어댑터 경유 스모크 (값=포인터, 깊이=%zu)\n", kCap);
 
-    // 1. 바닥 기준선 : 뮤텍스 + std::queue
-    {
-        std::mutex m;
-        std::queue<int> q;
-        int sum = 0;
-        for (int i = 0; i < kSmoke; ++i) {
-            std::lock_guard<std::mutex> lk(m);
-            q.push(i);
-        }
-        for (int i = 0; i < kSmoke; ++i) {
-            std::lock_guard<std::mutex> lk(m);
-            sum += q.front();
-            q.pop();
-        }
-        Check("mutex+std", sum == kSmoke * (kSmoke - 1) / 2 && q.empty());
-    }
-
-    // 2. moodycamel
-    {
-        moodycamel::ConcurrentQueue<int> q;
-        int sum = 0, v = 0;
-        for (int i = 0; i < kSmoke; ++i)
-            q.enqueue(i);
-        for (int i = 0; i < kSmoke; ++i)
-            if (q.try_dequeue(v))
-                sum += v;
-        Check("moodycamel", sum == kSmoke * (kSmoke - 1) / 2);
-    }
-
-    // 3. rigtorp
-    {
-        rigtorp::MPMCQueue<int> q(kCap);
-        int sum = 0, v = 0;
-        for (int i = 0; i < kSmoke; ++i)
-            q.try_push(i);
-        for (int i = 0; i < kSmoke; ++i)
-            if (q.try_pop(v))
-                sum += v;
-        Check("rigtorp", sum == kSmoke * (kSmoke - 1) / 2);
-    }
-
-    // 4. atomic_queue
-    //    B2 변종을 쓰는 이유 : 기본 AtomicQueue 는 "빈 칸" 표시로 특정 값(NIL)을 예약하는데,
-    //    나중에 포인터를 담으면 그 값과 충돌해 컴파일이 막힌다. B2 는 그 예약이 없다.
-    {
-        atomic_queue::AtomicQueueB2<int> q(kCap);
-        int sum = 0, v = 0;
-        for (int i = 0; i < kSmoke; ++i)
-            q.try_push(i);
-        for (int i = 0; i < kSmoke; ++i)
-            if (q.try_pop(v))
-                sum += v;
-        Check("atomic_queue", sum == kSmoke * (kSmoke - 1) / 2);
-    }
-
-    // 5. Vyukov
-    {
-        vyukov::MPMCQueue<int> q(kCap);
-        int sum = 0, v = 0;
-        for (int i = 0; i < kSmoke; ++i)
-            q.try_push(i);
-        for (int i = 0; i < kSmoke; ++i)
-            if (q.try_pop(v))
-                sum += v;
-        Check("vyukov", sum == kSmoke * (kSmoke - 1) / 2);
-    }
-
-    // 6. boost::lockfree
-    {
-        boost::lockfree::queue<int> q(kCap);
-        int sum = 0, v = 0;
-        for (int i = 0; i < kSmoke; ++i)
-            q.push(i);
-        for (int i = 0; i < kSmoke; ++i)
-            if (q.pop(v))
-                sum += v;
-        Check("boost", sum == kSmoke * (kSmoke - 1) / 2);
-        std::printf("  %-16s is_lock_free=%d\n", "boost(질의)", (int)q.is_lock_free());
-    }
-
+    Check<qbench::MutexStdQueue>();
+    Check<qbench::MoodycamelQueue>();
+    Check<qbench::RigtorpQueue>();
+    Check<qbench::AtomicQueueQueue>();
+    Check<qbench::VyukovQueue>();
+    Check<qbench::BoostQueue>();
 #ifdef QBENCH_WITH_TBB
-    // 7. TBB
-    {
-        tbb::concurrent_queue<int> q;
-        int sum = 0, v = 0;
-        for (int i = 0; i < kSmoke; ++i)
-            q.push(i);
-        for (int i = 0; i < kSmoke; ++i)
-            if (q.try_pop(v))
-                sum += v;
-        Check("tbb", sum == kSmoke * (kSmoke - 1) / 2);
-    }
+    Check<qbench::TbbQueue>();
+#else
+    std::printf("  %-14s 건너뜀 (QBENCH_WITH_TBB 꺼짐)\n", "tbb");
 #endif
+    Check<qbench::OurQueue>();
 
-    // 8. 우리 큐
+    // boost 는 자기가 락프리로 동작 중인지 물어볼 수 있다. 나머지 큐는 이 질의가 없어서
+    // 디스어셈블로 봐야 한다(측정 하네스 붙이기 전에 할 일).
     {
-        LockFree::CLockFreeQueue<int> q;
-        q.Init(kCap);
-        int sum = 0, v = 0;
-        for (int i = 0; i < kSmoke; ++i)
-            q.Enqueue(i);
-        for (int i = 0; i < kSmoke; ++i)
-            if (q.Dequeue(&v))
-                sum += v;
-        Check("ours", sum == kSmoke * (kSmoke - 1) / 2);
+        qbench::BoostQueue b(kCap);
+        std::printf("\n  boost is_lock_free = %d\n", (int)b.IsLockFree());
     }
 
     std::printf("[compile_check] %s\n", g_fail == 0 ? "ALL PASS" : "FAIL 있음");
