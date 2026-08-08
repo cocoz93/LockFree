@@ -43,7 +43,11 @@ else
   echo "[tbb ] 없음 — TBB 빼고 빌드한다 (build_tbb.sh 를 먼저 돌릴 것)"
 fi
 
-# boost 는 vcpkg 경로를 뒤쪽에 둔다. 앞에 두면 vcpkg 안의 Windows용 TBB 헤더가 먼저 잡힌다.
+# boost 용 vcpkg 경로는 반드시 뒤쪽에 둔다.
+#   vcpkg 폴더에는 TBB 헤더도 같이 들어 있어서, 앞에 두면 여기서 빌드한 oneTBB 대신 그쪽 헤더가
+#   잡힌다(-H 로 실제 확인함). 같은 버전이라 빌드 자체는 성공하지만, 그러면 헤더는 vcpkg 것을
+#   보면서 링크는 리눅스에서 빌드한 .so 와 하게 된다 — 지금은 무해해도 버전이 어긋나는 날
+#   조용히 틀어지는 자리라 순서로 막아둔다.
 FLAGS+=( -I "$BOOST_INC" )
 
 echo "[빌드] $CXX $SRC -> $OUT"

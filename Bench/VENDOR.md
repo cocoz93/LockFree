@@ -67,8 +67,38 @@ build_msvc.bat            # Windows,  Visual Studio 2022
 - **rigtorp 의 `hardware_destructive_interference_size` 경고.** GCC 가 값이 튈 수 있다고 경고하므로
   `--param destructive-interference-size=64` 로 못박아 MSVC 쪽과 같은 값을 쓰게 한다.
 
-## 아직 안 한 것
+## 락프리 확인 결과 (2026-08-08)
 
-각 라이브러리가 **실제로 락프리로 인라인됐는지** 확인하는 절차. boost 는 `is_lock_free()` 질의로
-양쪽 다 `1` 을 확인했지만(compile_check 출력), 나머지는 디스어셈블로 봐야 한다.
-측정 하네스를 붙이기 전에 이걸 먼저 해야 "무엇을 재고 있는지"가 확실해진다.
+재기 전에 "각 큐가 실제로 어떤 명령으로 컴파일됐는지"를 봤다. 조용히 함수 호출로 내려간 큐가
+있으면 나중에 "느리다"는 결과가 설계 탓인지 빌드 탓인지 구분되지 않기 때문이다.
+
+**방법** — `disasm_probe.cpp` 가 큐마다 넣기/빼기를 인라인되지 않는 함수로 감싼다(어댑터는 전부
+인라인이라 그냥 두면 어느 명령이 어느 큐 것인지 구분되지 않는다). 오브젝트만 만들어 디스어셈블한다.
+
+```
+# Windows
+cl /c /std:c++17 /O2 ... disasm_probe.cpp /Fo:disasm_probe.obj
+dumpbin /disasm:nobytes disasm_probe.obj
+
+# 리눅스
+g++-13 -std=c++17 -O2 -mcx16 ... -c disasm_probe.cpp -o probe.o
+objdump -dr --no-show-raw-insn --demangle probe.o
+```
+
+**결과 — 우려했던 함정은 없었다.**
+
+| 확인 항목 | 결과 |
+|---|---|
+| 리눅스 libatomic(`__atomic_*`) 호출 | **0건**. `-mcx16` + `__sync` 조합이 제대로 인라인된다 |
+| 128비트 CAS(`lock cmpxchg16b`) | **우리 큐만 쓴다.** MSVC 16곳·GCC 6곳 전부 `CLockFreeQueue` 와 그 내부 풀 |
+| 나머지 6종 | 전부 `lock cmpxchg` / `lock xadd` / `xchg` 로 락프리 |
+| mutex + std::queue | `pthread_mutex_lock` / `_Mtx_lock` 호출 — 기준선이므로 정상 |
+
+**부수적으로 알게 된 것**
+
+- **boost 는 128비트 CAS 를 쓰지 않는다.** 우리와 같은 태그드 포인터 계열인데 `lock cmpxchg`(64비트)만
+  나온다. 포인터를 접어 태그와 한 워드에 담는 방식으로 보이는데, **이건 관찰에서 나온 추정이라
+  단정하지 않는다.** 직계 비교 대상이니 결과를 읽을 때 이 차이를 같이 봐야 한다.
+- **같은 소스인데 컴파일러가 다르게 자른다.** MSVC 는 우리 큐의 `Enqueue`/`Dequeue` 를 프로브 안까지
+  인라인했고, GCC 는 별도 함수로 두고 꼬리 점프(`jmp`)로 넘겼다. 결함이 아니라 컴파일러 차이지만,
+  디스어셈블을 읽을 때 "프로브가 비어 보인다"고 오판하기 쉬운 자리다.

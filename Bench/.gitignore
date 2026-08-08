@@ -4,7 +4,11 @@
 *.pdb
 *.ilk
 *.dll
+*.o
 *_gcc
+
+# 디스어셈블 리스팅 (필요할 때 VENDOR.md 의 명령으로 다시 뽑는다)
+disasm_*.txt
 
 # 덩치가 커서 저장소에 넣지 않는 의존물 (VENDOR.md 의 재현 절차로 대신한다)
 third_party/boost/
